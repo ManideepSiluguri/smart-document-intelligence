@@ -2,7 +2,7 @@
 Smart Document Intelligence System
 ====================================
 Covers: NLP, Text Classification, Summarization, Prompt Engineering,
-        LLM API Integration (OpenAI/Gemini), RAG pipeline basics, REST API backend
+        LLM API Integration (Gemini), RAG pipeline basics, REST API backend
 
 Author: Manideep Siluguri
 """
@@ -10,6 +10,8 @@ Author: Manideep Siluguri
 # ─────────────────────────────────────────────
 # SECTION 1: IMPORTS & SETUP
 # ─────────────────────────────────────────────
+import os
+import re
 import pandas as pd
 import numpy as np
 from sklearn.model_selection import train_test_split
@@ -19,10 +21,26 @@ from sklearn.svm import SVC
 from sklearn.metrics import (accuracy_score, precision_score,
                              recall_score, f1_score, classification_report)
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics.pairwise import cosine_similarity
 import matplotlib.pyplot as plt
 import seaborn as sns
+import google.generativeai as genai
 import warnings
 warnings.filterwarnings('ignore')
+
+# ── Gemini API Setup ──
+# Set your API key as an environment variable:
+#   export GEMINI_API_KEY="your_key_here"
+# Get a free key at: https://aistudio.google.com/app/apikey
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+    gemini_model = genai.GenerativeModel('gemini-1.5-flash')
+    print("   Gemini API configured successfully.")
+else:
+    gemini_model = None
+    print("   WARNING: GEMINI_API_KEY not set. RAG will use mock responses.")
 
 print("=" * 60)
 print("  Smart Document Intelligence System")
@@ -100,8 +118,6 @@ print(f"   Distribution:\n{df['label'].value_counts().to_string()}")
 # ─────────────────────────────────────────────
 print("\n[2/5] Preprocessing text data...")
 
-import re
-
 def preprocess_text(text):
     """Clean and normalize text for ML models"""
     text = text.lower()
@@ -114,8 +130,6 @@ df['clean_text'] = df['text'].apply(preprocess_text)
 print(f"   Sample original : {df['text'][0][:60]}...")
 print(f"   Sample cleaned  : {df['clean_text'][0][:60]}...")
 
-# Label encoding
-from sklearn.preprocessing import LabelEncoder
 le = LabelEncoder()
 df['label_encoded'] = le.fit_transform(df['label'])
 print(f"   Label mapping   : {dict(zip(le.classes_, le.transform(le.classes_)))}")
@@ -169,7 +183,7 @@ for model, m in results.items():
     print(f"   │ {model:<19} │  {m['accuracy']:.2%}  │   {m['precision']:.2%}  │ {m['recall']:.2%} │ {m['f1']:.2%} │")
 print("   └─────────────────────┴──────────┴───────────┴────────┴────────┘")
 
-best_model = lr_pipeline  # use for predictions
+best_model = lr_pipeline
 print(f"\n   Best model: Logistic Regression selected for deployment")
 
 # ── LIVE PREDICTIONS on unseen documents ──
@@ -207,13 +221,10 @@ for label in le.classes_:
     print(f"   {label:<12} {r['precision']:>10.2%} {r['recall']:>8.2%} {r['f1-score']:>8.2%}")
 
 
-
 # ─────────────────────────────────────────────
 # SECTION 5: NLP — EXTRACTIVE SUMMARIZATION
 # ─────────────────────────────────────────────
 print("\n[4/5] Building extractive summarization engine...")
-
-from sklearn.metrics.pairwise import cosine_similarity
 
 def extractive_summarize(text, num_sentences=2):
     """
@@ -224,23 +235,19 @@ def extractive_summarize(text, num_sentences=2):
     if len(sentences) <= num_sentences:
         return text
 
-    # TF-IDF vectorize sentences
     vectorizer = TfidfVectorizer(stop_words='english')
     try:
         tfidf_matrix = vectorizer.fit_transform(sentences)
     except Exception:
         return text
 
-    # Score each sentence by average similarity to all others
     similarity_matrix = cosine_similarity(tfidf_matrix)
     scores = similarity_matrix.sum(axis=1)
 
-    # Pick top N sentences in original order
     top_indices = sorted(np.argsort(scores)[-num_sentences:])
     summary = '. '.join([sentences[i] for i in top_indices]) + '.'
     return summary
 
-# Test summarization on multiple document types
 test_docs = [
     ("Financial Report", """
 Q1 2026 Financial Report shows that revenue grew 18% year over year to reach $12.4 million.
@@ -279,23 +286,22 @@ for doc_type, text in test_docs:
     print()
 
 
-
 # ─────────────────────────────────────────────
-# SECTION 6: SIMPLE RAG PIPELINE
-# Retrieval-Augmented Generation — core concept
+# SECTION 6: RAG PIPELINE WITH GEMINI API
+# Retrieval-Augmented Generation
 # ─────────────────────────────────────────────
 print("\n[5/5] Building RAG (Retrieval-Augmented Generation) pipeline...")
 
 class SimpleRAGPipeline:
     """
-    RAG Pipeline: Index documents → Retrieve relevant chunks → Generate answer.
+    RAG Pipeline: Index documents → Retrieve relevant chunks → Generate answer via Gemini.
     In production: replace TF-IDF retriever with vector DB (FAISS / Pinecone).
-    LLM call replaced with mock — swap in openai.ChatCompletion or google.generativeai.
     """
 
-    def __init__(self, documents: list):
+    def __init__(self, documents: list, gemini_model=None):
         self.documents = documents
-        self.vectorizer = TfidfVectorizer(stop_words='english', ngram_range=(1,2))
+        self.gemini_model = gemini_model
+        self.vectorizer = TfidfVectorizer(stop_words='english', ngram_range=(1, 2))
         self.doc_vectors = self.vectorizer.fit_transform(documents)
         print(f"   RAG index built: {len(documents)} documents indexed")
 
@@ -307,44 +313,43 @@ class SimpleRAGPipeline:
         return [(self.documents[i], similarities[i]) for i in top_indices]
 
     def build_prompt(self, query: str, chunks: list) -> str:
-        """Build a simple query prompt from retrieved chunks"""
+        """Build a prompt from retrieved chunks"""
         context = "\n\n---\n\n".join(
             [f"[Chunk {i+1}]: {chunk}" for i, chunk in enumerate(chunks)]
         )
-        return f"Context:\n{context}\n\nQuestion: {query}\n\nAnswer:"
+        return (
+            f"You are a document analysis assistant. "
+            f"Answer the question based only on the context provided below.\n\n"
+            f"Context:\n{context}\n\n"
+            f"Question: {query}\n\n"
+            f"Answer:"
+        )
 
     def answer(self, query: str) -> dict:
-        """Full RAG pipeline: retrieve → build prompt → (mock) LLM call"""
+        """Full RAG pipeline: retrieve → build prompt → Gemini API call"""
         retrieved = self.retrieve(query, top_k=2)
         chunks = [doc for doc, score in retrieved]
         prompt = self.build_prompt(query, chunks)
 
-        # ── In production, replace this with real LLM call: ──
-        # import openai
-        # response = openai.ChatCompletion.create(
-        #     model="gpt-4",
-        #     messages=[{"role": "user", "content": prompt}]
-        # )
-        # answer = response.choices[0].message.content
-        #
-        # import google.generativeai as genai
-        # model = genai.GenerativeModel('gemini-pro')
-        # answer = model.generate_content(prompt).text
-
-        mock_answer = f"[LLM would answer based on retrieved chunks] Top match: '{chunks[0][:80]}...'"
+        if self.gemini_model:
+            try:
+                response = self.gemini_model.generate_content(prompt)
+                answer = response.text
+            except Exception as e:
+                answer = f"[Gemini API error: {e}]"
+        else:
+            answer = f"[Mock] Top match: '{chunks[0][:80]}...'"
 
         return {
             "query": query,
             "retrieved_chunks": chunks,
             "similarity_scores": [round(score, 3) for _, score in retrieved],
-            "answer": mock_answer
+            "answer": answer
         }
 
 
-# Build RAG index from our document dataset
-rag_pipeline = SimpleRAGPipeline(df['text'].tolist())
+rag_pipeline = SimpleRAGPipeline(df['text'].tolist(), gemini_model=gemini_model)
 
-# Test queries
 test_queries = [
     "What is the payment amount due?",
     "Tell me about machine learning skills",
@@ -358,17 +363,17 @@ for query in test_queries:
     print(f"   Chunk 1  : {result['retrieved_chunks'][0][:90]}...")
     print(f"   Chunk 2  : {result['retrieved_chunks'][1][:90]}...")
     print(f"   Scores   : {result['similarity_scores']}")
-    print(f"   Answer   : {result['answer'][:100]}")
+    print(f"   Answer   : {result['answer'][:150]}")
     print()
 
 
 # ─────────────────────────────────────────────
-# SECTION 8: VISUALIZATION
+# SECTION 7: VISUALIZATION
 # ─────────────────────────────────────────────
-fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+fig, axes = plt.subplots(1, 3, figsize=(18, 5))
 fig.suptitle('Smart Document Intelligence — Model Performance', fontsize=14, fontweight='bold')
 
-# Plot 1: Model comparison
+# Plot 1: Model comparison (matplotlib)
 models = list(results.keys())
 metrics = ['accuracy', 'precision', 'recall', 'f1']
 x = np.arange(len(metrics))
@@ -392,7 +397,7 @@ for bar in bars2:
     ax1.text(bar.get_x() + bar.get_width()/2., bar.get_height() + 0.02,
              f'{bar.get_height():.2f}', ha='center', va='bottom', fontsize=9)
 
-# Plot 2: Document category distribution
+# Plot 2: Document category distribution (matplotlib)
 ax2 = axes[1]
 label_counts = df['label'].value_counts()
 colors = ['#1F4E79', '#2E86C1', '#5DADE2', '#85C1E9', '#AED6F1']
@@ -400,9 +405,28 @@ wedges, texts, autotexts = ax2.pie(label_counts.values, labels=label_counts.inde
                                     autopct='%1.0f%%', colors=colors, startangle=90)
 ax2.set_title('Document Category Distribution')
 
+# Plot 3: Per-class F1 heatmap using seaborn
+ax3 = axes[2]
+categories = le.classes_
+lr_f1_scores = [report[cat]['f1-score'] for cat in categories]
+svm_report = classification_report(y_test, svm_pred, target_names=le.classes_, output_dict=True)
+svm_f1_scores = [svm_report[cat]['f1-score'] for cat in categories]
+
+heatmap_data = pd.DataFrame(
+    [lr_f1_scores, svm_f1_scores],
+    index=['Logistic Regression', 'SVM'],
+    columns=categories
+)
+sns.heatmap(heatmap_data, annot=True, fmt='.2f', cmap='Blues',
+            ax=ax3, vmin=0, vmax=1, linewidths=0.5)
+ax3.set_title('Per-Class F1 Score Heatmap')
+ax3.set_xlabel('Document Category')
+ax3.set_ylabel('Model')
+
 plt.tight_layout()
 plt.savefig('/home/claude/nlp_project/model_performance.png', dpi=150, bbox_inches='tight')
 plt.close()
+print("   Visualization saved: model_performance.png")
 
 print("\n" + "=" * 60)
 print("  ✓ Document Intelligence System — Complete")
@@ -412,6 +436,6 @@ print("""
   1. Text preprocessing pipeline
   2. Document classification (Logistic Regression + SVM)
   3. Extractive summarization (TF-IDF sentence scoring)
-  4. RAG pipeline (retrieve + LLM call)
-  5. Performance visualization
+  4. RAG pipeline with Gemini API integration
+  5. Performance visualization (matplotlib + seaborn)
 """)
